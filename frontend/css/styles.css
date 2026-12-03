@@ -271,9 +271,54 @@ box-shadow: 0 -10px 25px rgba(0,0,0,0.2); animation: popIn 0.3s ease-out; text-a
 .processing-overlay {
 position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; height: 100dvh;
 background: rgba(0,0,0,0.8); z-index: 999990; display: flex; flex-direction: column;
-justify-content: center; align-items: center; color: white;
+justify-content: center; align-items: center; color: white; padding: 1.5rem; box-sizing: border-box; text-align: center;
 }
 .processing-spinner { font-size: 5rem; animation: spin 1s linear infinite; margin-bottom: 20px; }
+
+.processing-progress-wrap {
+width: min(290px, 80vw);
+margin-top: 1.35rem;
+display: flex;
+flex-direction: column;
+align-items: center;
+gap: 0.55rem;
+}
+.processing-progress-track {
+width: 100%;
+height: 12px;
+background: rgba(255, 255, 255, 0.22);
+border-radius: 999px;
+overflow: hidden;
+box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+.processing-progress-fill {
+position: relative;
+width: 0%;
+height: 100%;
+border-radius: 999px;
+background: linear-gradient(90deg, #4A90E2 0%, #64B5F6 100%);
+transition: width 0.16s ease-out;
+overflow: hidden;
+}
+.processing-progress-fill::after {
+content: '';
+position: absolute;
+inset: 0;
+background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.38) 50%, transparent 100%);
+transform: translateX(-100%);
+animation: processingSheen 1.5s ease-in-out infinite;
+}
+@keyframes processingSheen {
+0% { transform: translateX(-100%); }
+100% { transform: translateX(100%); }
+}
+.processing-eta {
+margin: 0;
+font-size: 0.95rem;
+font-weight: 600;
+opacity: 0.85;
+letter-spacing: 0.01em;
+}
 
 .time-content { justify-content: center; gap: 2rem; padding: 2rem 1.5rem; }
 .time-card-box {
@@ -715,11 +760,15 @@ font-family: inherit;
 box-sizing: border-box;
 transition: border-color 0.15s ease;
 }
-.admin-select-trigger:hover,
-.admin-select-trigger:focus-visible,
+.admin-select-trigger:hover:not(:disabled),
+.admin-select-trigger:focus-visible:not(:disabled),
 .admin-select-trigger.open {
 border-color: var(--primary-color);
 outline: none;
+}
+.admin-select-trigger:disabled {
+opacity: 0.6;
+cursor: wait;
 }
 
 .admin-select-value {
@@ -747,6 +796,12 @@ opacity: 0.65;
 white-space: nowrap;
 overflow: hidden;
 text-overflow: ellipsis;
+}
+.admin-select-id.warn {
+color: var(--error-color);
+opacity: 0.95;
+font-family: inherit;
+font-weight: 600;
 }
 
 .admin-select-chevron {

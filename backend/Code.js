@@ -8,7 +8,7 @@
 //   AI_Model_Change        = Admin password for the hidden AI Model Settings screen
 // Optional Script Properties:
 //   GEMINI_FLASH_MODEL     = Main AI Model ID (default: gemini-4-hydrogen)
-//   GEMINI_FALLBACK_MODEL  = Backup AI Model ID on 429/503 (default: gemini-3.1-flash-lite)
+//   GEMINI_FALLBACK_MODEL  = Backup AI Model ID on any Main model failure (default: gemini-3.1-flash-lite)
 // ==========================================
 
 const DEFAULT_GEMINI_FLASH_MODEL = 'gemini-4-hydrogen';
@@ -147,20 +147,247 @@ function clearAdminAuthFailures() {
 
 // ==========================================
 // Live Google Free Gemini / Gemma Model Catalog
+// Cross-references Google's live /v1beta/models endpoint with Google's official
+// Gemini Developer API pricing & deprecations documentation on every refresh.
+// Fail-closed: only models explicitly verified as Free of charge ($0) on the
+// Free Tier, non-deprecated, and capable of image expiry scanning are shown.
 // ==========================================
-function isEligibleFreeExpiryModel(rawModel) {
-  if (!rawModel || typeof rawModel.name !== 'string') return false;
+const OFFICIAL_PRICING_DOC_URLS = [
+  'https://ai.google.dev/gemini-api/docs/pricing.md.txt',
+  'https://aistudio.google.com/docs/pricing.md'
+];
+
+const OFFICIAL_DEPRECATIONS_DOC_URLS = [
+  'https://ai.google.dev/gemini-api/docs/deprecations.md.txt',
+  'https://aistudio.google.com/docs/deprecations.md'
+];
+
+// Fallback snapshot verified directly from ai.google.dev/gemini-api/docs/pricing.md.txt
+// Used ONLY if Google's documentation hosts are temporarily unreachable during a live refresh.
+const VERIFIED_FREE_GEMINI_SNAPSHOT = {
+  'gemini-4-hydrogen': { freeTierEligible: true, alwaysFree: false },
+  'gemini-3.8-flash': { freeTierEligible: true, alwaysFree: false },
+  'gemini-3.6-flash': { freeTierEligible: true, alwaysFree: false },
+  'gemini-3.5-flash-lite': { freeTierEligible: true, alwaysFree: false },
+  'gemini-3.1-flash-lite': { freeTierEligible: true, alwaysFree: false },
+  'gemini-3-flash-preview': { freeTierEligible: true, alwaysFree: false },
+  'gemini-2.5-flash-lite': { freeTierEligible: true, alwaysFree: false }
+};
+
+// Baseline deprecated / shut-down / auto-routed models from ai.google.dev/gemini-api/docs/deprecations.md.txt
+const BASELINE_DEPRECATED_MODELS = {
+  'gemini-4-argon': true,
+  'gemini-3.7-flash': true,
+  'gemini-3.5-flash': true,
+  'gemini-3-pro-preview': true,
+  'gemini-3.1-flash-lite-preview': true,
+  'gemini-2.5-pro': true,
+  'gemini-2.5-pro-preview-03-25': true,
+  'gemini-2.5-pro-preview-05-06': true,
+  'gemini-2.5-pro-preview-06-05': true,
+  'gemini-2.5-flash': true,
+  'gemini-2.5-flash-lite-preview-09-2025': true,
+  'gemini-2.5-flash-preview-05-20': true,
+  'gemini-2.5-flash-preview-09-2025': true,
+  'gemini-2.0-flash': true,
+  'gemini-2.0-flash-001': true,
+  'gemini-2.0-flash-lite': true,
+  'gemini-2.0-flash-lite-001': true,
+  'gemini-2.0-flash-lite-preview': true,
+  'gemini-2.0-flash-lite-preview-02-05': true
+};
+
+function parseOfficialPricingDoc(markdownText) {
+  const result = {
+    models: {},
+    entryCount: 0,
+    gemmaFree: false,
+    gemmaAlwaysFree: false
+  };
+  if (!markdownText || typeof markdownText !== 'string') return result;
+
+  const sections = markdownText.split(/(?=^##\s+)/m);
+  for (let i = 0; i < sections.length; i++) {
+    const sec = sections[i];
+    const hMatch = sec.match(/^##\s+([^\n{]+)/);
+    if (!hMatch) continue;
+    const title = hMatch[1].trim();
+    if (/^(AI Agent Context|Pricing for|Notes)/i.test(title)) continue;
+
+    // Inspect the Standard tier table (or the first table if the section has no tabs)
+    const stdTabMatch = sec.match(/\{%\s*tab\s+title="Standard"\s*%\}([\s\S]*?)\{%\s*\/tab\s*%\}/i);
+    const searchScope = stdTabMatch ? stdTabMatch[1] : sec;
+    const tblMatch = searchScope.match(/\{%\s*table\s*%\}([\s\S]*?)\{%\s*\/table\s*%\}/i);
+    if (!tblMatch) continue;
+
+    let freeInput = '';
+    let freeOutput = '';
+    let paidInput = '';
+    let paidOutput = '';
+
+    const rows = tblMatch[1].split(/^\s*---\s*$/m);
+    for (let r = 0; r < rows.length; r++) {
+      const rawCells = rows[r].split(/^\s*\*\s+/m);
+      const cells = [];
+      for (let c = 0; c < rawCells.length; c++) {
+        const cleaned = rawCells[c].replace(/\s+/g, ' ').trim();
+        if (cleaned) cells.push(cleaned);
+      }
+      if (cells.length >= 3) {
+        if (/^input price/i.test(cells[0])) {
+          freeInput = cells[1];
+          paidInput = cells[2];
+        } else if (/^output price/i.test(cells[0])) {
+          freeOutput = cells[1];
+          paidOutput = cells[2];
+        }
+      }
+    }
+
+    const isFreeInput = /free of charge/i.test(freeInput) && !/not available|\$/i.test(freeInput);
+    const isFreeOutput =
+      (/free of charge/i.test(freeOutput) && !/not available|\$/i.test(freeOutput)) ||
+      /not applicable/i.test(freeOutput);
+    const freeTierEligible = isFreeInput && isFreeOutput;
+    const alwaysFree =
+      freeTierEligible &&
+      /not available/i.test(paidInput) &&
+      /not available/i.test(paidOutput);
+
+    if (/\bgemma\b/i.test(title)) {
+      if (freeTierEligible) {
+        result.gemmaFree = true;
+        if (alwaysFree) result.gemmaAlwaysFree = true;
+      }
+    }
+
+    // Collect backticked model IDs declared in the section header area (before tabs/table)
+    const headArea = sec.split(/\{%\s*(?:tabs|table)\s*%\}/i)[0] || sec.slice(0, 600);
+    const idRegex = /`((?:gemini|gemma|imagen|veo|lyria|genie)[a-z0-9._-]*)`/gi;
+    let idMatch;
+    while ((idMatch = idRegex.exec(headArea)) !== null) {
+      const modelId = idMatch[1].toLowerCase();
+      if (!result.models[modelId]) {
+        result.entryCount++;
+      }
+      result.models[modelId] = {
+        freeTierEligible: freeTierEligible,
+        alwaysFree: alwaysFree
+      };
+    }
+  }
+
+  return result;
+}
+
+function parseOfficialDeprecationsDoc(markdownText) {
+  const deprecated = {};
+  const baseKeys = Object.keys(BASELINE_DEPRECATED_MODELS);
+  for (let i = 0; i < baseKeys.length; i++) {
+    deprecated[baseKeys[i]] = true;
+  }
+  if (!markdownText || typeof markdownText !== 'string') return deprecated;
+
+  const nowMs = Date.now();
+  const sections = markdownText.split(/(?=^#{2,3}\s+)/m);
+  for (let i = 0; i < sections.length; i++) {
+    const sec = sections[i];
+    const hMatch = sec.match(/^#{2,3}\s+([^\n{]+)/);
+    if (!hMatch) continue;
+    const heading = hMatch[1].trim();
+    const isDeprecatedSection = /deprecated/i.test(heading);
+
+    const tableRegex = /\{%\s*table\s*%\}([\s\S]*?)\{%\s*\/table\s*%\}/gi;
+    let tblMatch;
+    while ((tblMatch = tableRegex.exec(sec)) !== null) {
+      const rows = tblMatch[1].split(/^\s*---\s*$/m);
+      for (let r = 0; r < rows.length; r++) {
+        const rawCells = rows[r].split(/^\s*\*\s+/m);
+        const cells = [];
+        for (let c = 0; c < rawCells.length; c++) {
+          const cleaned = rawCells[c].replace(/\s+/g, ' ').trim();
+          if (cleaned) cells.push(cleaned);
+        }
+        if (cells.length < 3 || /^model$/i.test(cells[0])) continue;
+        const idMatch = cells[0].match(/`([a-z0-9._-]+)`/i);
+        if (!idMatch) continue;
+
+        const modelId = idMatch[1].toLowerCase();
+        const shutdownStr = cells[2] || '';
+        const replacementStr = cells[3] || '';
+
+        let isDep = isDeprecatedSection;
+        if (/is deprecated|no longer available|automatically routes/i.test(replacementStr)) {
+          isDep = true;
+        }
+        if (shutdownStr && !/no shutdown|n\/a/i.test(shutdownStr)) {
+          const parsedDate = Date.parse(shutdownStr);
+          if (!isNaN(parsedDate) && parsedDate <= nowMs) {
+            isDep = true;
+          }
+        }
+        if (isDep) {
+          deprecated[modelId] = true;
+        }
+      }
+    }
+  }
+
+  return deprecated;
+}
+
+function fetchDocTextWithFallback(urls, initialResponse) {
+  if (initialResponse && initialResponse.getResponseCode() >= 200 && initialResponse.getResponseCode() < 300) {
+    const initialText = initialResponse.getContentText() || '';
+    if (initialText.length > 200) return initialText;
+  }
+
+  const startIndex = initialResponse ? 1 : 0;
+  for (let i = startIndex; i < urls.length; i++) {
+    try {
+      const res = UrlFetchApp.fetch(urls[i], {
+        method: 'get',
+        muteHttpExceptions: true
+      });
+      const code = res.getResponseCode();
+      if (code >= 200 && code < 300) {
+        const txt = res.getContentText() || '';
+        if (txt.length > 200) return txt;
+      }
+    } catch (_err) {
+      // Try next fallback URL
+    }
+  }
+  return '';
+}
+
+function resolveOfficialPricingEntry(lowerId, pricingInfo) {
+  if (pricingInfo.models[lowerId]) {
+    return pricingInfo.models[lowerId];
+  }
+  // Allow stable numeric revision aliases (e.g. -001, -002) ONLY if not preview/experimental
+  if (!/(preview|exp)/i.test(lowerId) && /-\d{3}$/.test(lowerId)) {
+    const baseId = lowerId.replace(/-\d{3}$/, '');
+    if (pricingInfo.models[baseId]) {
+      return pricingInfo.models[baseId];
+    }
+  }
+  return null;
+}
+
+function classifyEligibleFreeExpiryModel(rawModel, pricingInfo, deprecatedMap) {
+  if (!rawModel || typeof rawModel.name !== 'string') return null;
   const methods = Array.isArray(rawModel.supportedGenerationMethods)
     ? rawModel.supportedGenerationMethods
     : [];
-  if (methods.indexOf('generateContent') === -1) return false;
+  if (methods.indexOf('generateContent') === -1) return null;
 
   const id = rawModel.name.replace(/^models\//i, '').trim();
   const lower = id.toLowerCase();
 
   const isGemini = lower.indexOf('gemini-') === 0;
   const isGemma = lower.indexOf('gemma-') === 0;
-  if (!isGemini && !isGemma) return false;
+  if (!isGemini && !isGemma) return null;
 
   // Exclude non-scanning / specialized modalities (audio, TTS, image gen, video, embeddings, robotics, etc.)
   if (
@@ -168,31 +395,60 @@ function isEligibleFreeExpiryModel(rawModel) {
       lower
     )
   ) {
-    return false;
+    return null;
+  }
+
+  // Exclude moving aliases (-latest) and experimental snapshots whose pricing/target can change silently
+  if (/(-latest$|\bexp\b|-exp-|-exp$)/i.test(lower)) return null;
+
+  // Exclude officially deprecated, shut-down, or auto-routed models
+  const baseNoRev = lower.replace(/-\d{3}$/, '');
+  if (deprecatedMap[lower] || (baseNoRev !== lower && deprecatedMap[baseNoRev])) {
+    return null;
   }
 
   if (isGemini) {
-    // Exclude deprecated 1.x / 2.0 models
-    if (/^gemini-(1\.0|1\.5|2\.0|pro\b)/i.test(lower)) return false;
+    // Exclude deprecated legacy 1.x / 2.0 / unversioned pro models
+    if (/^gemini-(1\.0|1\.5|2\.0|pro\b)/i.test(lower)) return null;
 
-    // Exclude paid-only tiers (Pro, Ultra, Neon, Carbon, Argon)
-    if (/(^|[-_])(pro|ultra|neon|carbon|argon)($|[-_])/i.test(lower)) return false;
+    // Fail-closed cost verification against Google's official pricing documentation
+    const entry = resolveOfficialPricingEntry(lower, pricingInfo);
+    if (!entry || !entry.freeTierEligible) {
+      return null;
+    }
 
-    // Keep free-tier Flash / Flash-Lite / Hydrogen models
-    return /(flash|hydrogen)/i.test(lower);
+    return {
+      family: 'gemini',
+      costTier: entry.alwaysFree ? 'always_free' : 'free_tier'
+    };
   }
 
   if (isGemma) {
-    // Exclude text-only Gemma variants (Gemma 1/2, Gemma 3 1B, Gemma 3n) that do not support image input
-    if (/^gemma-(1|2)\b/i.test(lower)) return false;
-    if (/^gemma-3-1b\b/i.test(lower)) return false;
-    if (/^gemma-3n\b/i.test(lower)) return false;
+    // Exclude text-only Gemma variants (Gemma 1/2, Gemma 3 1B, Gemma 3n) that do not support image input on Gemini API
+    if (/^gemma-(1|2)\b/i.test(lower)) return null;
+    if (/^gemma-3-1b\b/i.test(lower)) return null;
+    if (/^gemma-3n\b/i.test(lower)) return null;
 
-    // Keep multimodal Gemma 3 (4B/12B/27B) and Gemma 4+ models
-    return /^gemma-([3-9]|[1-9]\d)/i.test(lower);
+    // Keep multimodal Gemma 3 (4B/12B/27B) and Gemma 4+ models only if official pricing confirms Free of charge
+    if (!/^gemma-([3-9]|[1-9]\d)/i.test(lower)) return null;
+
+    const exactEntry = pricingInfo.models[lower];
+    if (exactEntry) {
+      if (!exactEntry.freeTierEligible) return null;
+      return {
+        family: 'gemma',
+        costTier: exactEntry.alwaysFree ? 'always_free' : 'free_tier'
+      };
+    }
+
+    if (!pricingInfo.gemmaFree) return null;
+    return {
+      family: 'gemma',
+      costTier: pricingInfo.gemmaAlwaysFree ? 'always_free' : 'free_tier'
+    };
   }
 
-  return false;
+  return null;
 }
 
 function getModelSortWeight(modelObj) {
@@ -204,8 +460,6 @@ function getModelSortWeight(modelObj) {
   const verMatch = lower.match(/^(?:gemini|gemma)-(\d+(?:\.\d+)?)/);
   if (verMatch) {
     versionScore = parseFloat(verMatch[1]) || 0;
-  } else if (lower.indexOf('-latest') !== -1) {
-    versionScore = 2.0;
   }
 
   let sizeScore = 0;
@@ -226,23 +480,88 @@ function fetchLiveFreeModels(apiKey) {
     throw new Error('GEMINI_API_KEY is not set in Google Apps Script Script Properties.');
   }
 
+  const firstModelsUrl = 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=100';
+  let firstModelsRes = null;
+  let initialPricingRes = null;
+  let initialDeprecationsRes = null;
+
+  // Fetch /v1beta/models + official pricing & deprecations docs in parallel (never cached)
+  try {
+    const batch = UrlFetchApp.fetchAll([
+      {
+        url: firstModelsUrl,
+        method: 'get',
+        headers: { 'x-goog-api-key': apiKey },
+        muteHttpExceptions: true
+      },
+      {
+        url: OFFICIAL_PRICING_DOC_URLS[0],
+        method: 'get',
+        muteHttpExceptions: true
+      },
+      {
+        url: OFFICIAL_DEPRECATIONS_DOC_URLS[0],
+        method: 'get',
+        muteHttpExceptions: true
+      }
+    ]);
+    firstModelsRes = batch[0];
+    initialPricingRes = batch[1];
+    initialDeprecationsRes = batch[2];
+  } catch (_batchErr) {
+    // If any docs host caused fetchAll to throw, fetch /v1beta/models directly
+    firstModelsRes = UrlFetchApp.fetch(firstModelsUrl, {
+      method: 'get',
+      headers: { 'x-goog-api-key': apiKey },
+      muteHttpExceptions: true
+    });
+  }
+
+  // Parse live official pricing doc (or fall back to curated verified snapshot)
+  let pricingSource = 'verified_snapshot';
+  let pricingInfo = {
+    models: VERIFIED_FREE_GEMINI_SNAPSHOT,
+    entryCount: Object.keys(VERIFIED_FREE_GEMINI_SNAPSHOT).length,
+    gemmaFree: true,
+    gemmaAlwaysFree: true
+  };
+
+  const pricingDocText = fetchDocTextWithFallback(OFFICIAL_PRICING_DOC_URLS, initialPricingRes);
+  if (pricingDocText) {
+    const parsedPricing = parseOfficialPricingDoc(pricingDocText);
+    if (parsedPricing.entryCount >= 5) {
+      pricingInfo = parsedPricing;
+      pricingSource = 'live_official_docs';
+    }
+  }
+
+  // Parse live official deprecations doc merged with baseline deprecated models
+  const deprecationsDocText = fetchDocTextWithFallback(
+    OFFICIAL_DEPRECATIONS_DOC_URLS,
+    initialDeprecationsRes
+  );
+  const deprecatedMap = parseOfficialDeprecationsDoc(deprecationsDocText);
+
+  // Collect all pages from /v1beta/models
   const allModels = [];
   let pageToken = '';
   let pageCount = 0;
 
   do {
-    let url = 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=100';
-    if (pageToken) {
-      url += '&pageToken=' + encodeURIComponent(pageToken);
+    let res;
+    if (pageCount === 0 && firstModelsRes) {
+      res = firstModelsRes;
+    } else {
+      let url = firstModelsUrl;
+      if (pageToken) {
+        url += '&pageToken=' + encodeURIComponent(pageToken);
+      }
+      res = UrlFetchApp.fetch(url, {
+        method: 'get',
+        headers: { 'x-goog-api-key': apiKey },
+        muteHttpExceptions: true
+      });
     }
-
-    const res = UrlFetchApp.fetch(url, {
-      method: 'get',
-      headers: {
-        'x-goog-api-key': apiKey
-      },
-      muteHttpExceptions: true
-    });
 
     const code = res.getResponseCode();
     const text = res.getContentText() || '';
@@ -270,16 +589,18 @@ function fetchLiveFreeModels(apiKey) {
   const filtered = [];
   for (let i = 0; i < allModels.length; i++) {
     const raw = allModels[i];
-    if (!isEligibleFreeExpiryModel(raw)) continue;
+    const classification = classifyEligibleFreeExpiryModel(raw, pricingInfo, deprecatedMap);
+    if (!classification) continue;
+
     const id = raw.name.replace(/^models\//i, '').trim();
     if (!id || seen[id]) continue;
     seen[id] = true;
 
-    const family = id.toLowerCase().indexOf('gemma-') === 0 ? 'gemma' : 'gemini';
     filtered.push({
       id: id,
       displayName: String(raw.displayName || id).trim(),
-      family: family
+      family: classification.family,
+      costTier: classification.costTier
     });
   }
 
@@ -295,7 +616,11 @@ function fetchLiveFreeModels(apiKey) {
     return a.id.localeCompare(b.id);
   });
 
-  return filtered;
+  return {
+    models: filtered,
+    pricingSource: pricingSource,
+    refreshedAt: new Date().toISOString()
+  };
 }
 
 // ==========================================
@@ -328,9 +653,22 @@ function handleAdminAuth(body) {
 
   clearAdminAuthFailures();
 
-  let models;
+  const token = signAdminToken(cfg.adminPassword);
+
+  // When the frontend immediately performs a live refresh on Admin Settings load,
+  // return auth + current settings without doing a duplicate Google API fetch.
+  if (body.deferModelFetch === true) {
+    return jsonOutput({
+      ok: true,
+      adminToken: token,
+      currentMainModel: cfg.model,
+      currentBackupModel: cfg.fallbackModel
+    });
+  }
+
+  let catalog;
   try {
-    models = fetchLiveFreeModels(cfg.apiKey);
+    catalog = fetchLiveFreeModels(cfg.apiKey);
   } catch (err) {
     return jsonOutput({
       ok: false,
@@ -340,10 +678,12 @@ function handleAdminAuth(body) {
 
   return jsonOutput({
     ok: true,
-    adminToken: signAdminToken(cfg.adminPassword),
+    adminToken: token,
     currentMainModel: cfg.model,
     currentBackupModel: cfg.fallbackModel,
-    models: models
+    models: catalog.models,
+    pricingSource: catalog.pricingSource,
+    refreshedAt: catalog.refreshedAt
   });
 }
 
@@ -358,12 +698,14 @@ function handleAdminRefreshModels(body) {
   }
 
   try {
-    const models = fetchLiveFreeModels(cfg.apiKey);
+    const catalog = fetchLiveFreeModels(cfg.apiKey);
     return jsonOutput({
       ok: true,
       currentMainModel: cfg.model,
       currentBackupModel: cfg.fallbackModel,
-      models: models
+      models: catalog.models,
+      pricingSource: catalog.pricingSource,
+      refreshedAt: catalog.refreshedAt
     });
   } catch (err) {
     return jsonOutput({
@@ -393,20 +735,18 @@ function handleAdminUpdateModels(body) {
     });
   }
 
-  // Verify selected models against live free catalog (allowing keeping currently active values unchanged)
+  // Strictly verify BOTH selected models against the live zero-cost official catalog
   try {
-    const liveModels = fetchLiveFreeModels(cfg.apiKey);
+    const catalog = fetchLiveFreeModels(cfg.apiKey);
     const allowedSet = {};
-    for (let i = 0; i < liveModels.length; i++) {
-      allowedSet[liveModels[i].id] = true;
+    for (let i = 0; i < catalog.models.length; i++) {
+      allowedSet[catalog.models[i].id] = true;
     }
-    if (cfg.model) allowedSet[cfg.model] = true;
-    if (cfg.fallbackModel) allowedSet[cfg.fallbackModel] = true;
 
     if (!allowedSet[mainModel] || !allowedSet[backupModel]) {
       return jsonOutput({
         ok: false,
-        error: 'Selected model is not in the live free Gemini/Gemma model list.'
+        error: 'Only currently active, officially verified free ($0) Gemini or Gemma models can be saved.'
       });
     }
   } catch (err) {
@@ -470,19 +810,153 @@ function callGeminiWithRetry(model, apiKey, payload, maxRetries) {
   };
 
   let lastResponse = null;
+  let lastException = null;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    lastResponse = UrlFetchApp.fetch(url, options);
+    try {
+      lastResponse = UrlFetchApp.fetch(url, options);
+      lastException = null;
+    } catch (fetchErr) {
+      lastException = fetchErr;
+      lastResponse = null;
+      if (attempt < maxRetries) {
+        Utilities.sleep(300 * Math.pow(2, attempt));
+        continue;
+      }
+      return { response: null, exception: lastException };
+    }
+
     const code = lastResponse.getResponseCode();
     if (code >= 200 && code < 300) {
-      return lastResponse;
+      return { response: lastResponse, exception: null };
     }
     if (attempt < maxRetries && isRetryableStatus(code)) {
-      Utilities.sleep(400 * Math.pow(2, attempt));
+      Utilities.sleep(300 * Math.pow(2, attempt));
       continue;
     }
-    return lastResponse;
+    return { response: lastResponse, exception: null };
   }
-  return lastResponse;
+  return { response: lastResponse, exception: lastException };
+}
+
+function attemptExpiryScanWithModel(modelName, apiKey, payload, maxRetries) {
+  const callResult = callGeminiWithRetry(modelName, apiKey, payload, maxRetries);
+
+  if (callResult.exception || !callResult.response) {
+    return {
+      ok: false,
+      model: modelName,
+      statusCode: 0,
+      upstreamMsg:
+        callResult.exception && callResult.exception.message
+          ? String(callResult.exception.message)
+          : 'Network error contacting Google AI API.',
+      errorType: 'network'
+    };
+  }
+
+  const statusCode = callResult.response.getResponseCode();
+  const resText = callResult.response.getContentText() || '';
+
+  if (statusCode < 200 || statusCode >= 300) {
+    let upstreamMsg = resText;
+    try {
+      const errJson = JSON.parse(resText);
+      if (errJson && errJson.error && errJson.error.message) {
+        upstreamMsg = errJson.error.message;
+      }
+    } catch (_ignored) {}
+
+    return {
+      ok: false,
+      model: modelName,
+      statusCode: statusCode,
+      upstreamMsg: upstreamMsg,
+      errorType: 'http'
+    };
+  }
+
+  let apiJson;
+  try {
+    apiJson = JSON.parse(resText);
+  } catch (_jsonErr) {
+    return {
+      ok: false,
+      model: modelName,
+      statusCode: statusCode,
+      upstreamMsg: 'Model returned invalid JSON envelope.',
+      errorType: 'unreadable'
+    };
+  }
+
+  const parts =
+    (apiJson &&
+      apiJson.candidates &&
+      apiJson.candidates[0] &&
+      apiJson.candidates[0].content &&
+      apiJson.candidates[0].content.parts) ||
+    [];
+
+  let rawText = '';
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i] && typeof parts[i].text === 'string' && !parts[i].thought) {
+      rawText += parts[i].text;
+    }
+  }
+  rawText = rawText.trim();
+
+  if (!rawText) {
+    const blockReason =
+      apiJson && apiJson.promptFeedback && apiJson.promptFeedback.blockReason
+        ? 'Blocked: ' + apiJson.promptFeedback.blockReason
+        : 'Empty model response.';
+    return {
+      ok: false,
+      model: modelName,
+      statusCode: statusCode,
+      upstreamMsg: blockReason,
+      errorType: 'unreadable'
+    };
+  }
+
+  let parsed;
+  try {
+    parsed = parseModelJsonResponse(rawText);
+  } catch (_parseErr) {
+    return {
+      ok: false,
+      model: modelName,
+      statusCode: statusCode,
+      upstreamMsg: 'Model returned unreadable JSON output.',
+      errorType: 'unreadable'
+    };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      model: modelName,
+      statusCode: statusCode,
+      upstreamMsg: 'Model returned unexpected JSON structure.',
+      errorType: 'unreadable'
+    };
+  }
+
+  return {
+    ok: true,
+    model: modelName,
+    parsed: parsed
+  };
+}
+
+function isApiKeyAuthFailure(failure) {
+  if (!failure) return false;
+  const code = failure.statusCode;
+  const msg = String(failure.upstreamMsg || '');
+  return (
+    code === 401 ||
+    /API_KEY_INVALID|API key not valid/i.test(msg) ||
+    (code === 403 && /API_KEY|PERMISSION_DENIED/i.test(msg))
+  );
 }
 
 // Health check endpoint (open the /exec URL in a browser to verify deployment & key status)
@@ -685,91 +1159,98 @@ function doPost(e) {
       };
     }
 
-    let usedModel = cfg.model;
-    let apiResponse = callGeminiWithRetry(usedModel, cfg.apiKey, buildRequestPayload(usedModel), 2);
-    let statusCode = apiResponse.getResponseCode();
-
-    if (
-      (statusCode === 429 || statusCode === 503) &&
-      cfg.fallbackModel &&
-      cfg.fallbackModel !== usedModel
-    ) {
-      usedModel = cfg.fallbackModel;
-      apiResponse = callGeminiWithRetry(usedModel, cfg.apiKey, buildRequestPayload(usedModel), 1);
-      statusCode = apiResponse.getResponseCode();
+    // Build ordered failover chain: Main AI Model -> Backup AI Model
+    const modelQueue = [];
+    if (cfg.model) modelQueue.push(cfg.model);
+    if (cfg.fallbackModel && cfg.fallbackModel !== cfg.model) {
+      modelQueue.push(cfg.fallbackModel);
     }
 
-    const resText = apiResponse.getContentText() || '';
+    let successAttempt = null;
+    let usedFallback = false;
+    const failures = [];
 
-    if (statusCode < 200 || statusCode >= 300) {
-      let upstreamMsg = resText;
-      try {
-        const errJson = JSON.parse(resText);
-        if (errJson && errJson.error && errJson.error.message) {
-          upstreamMsg = errJson.error.message;
-        }
-      } catch (_ignored) {}
+    for (let mIdx = 0; mIdx < modelQueue.length; mIdx++) {
+      const candidateModel = modelQueue[mIdx];
+      const hasBackupRemaining = mIdx < modelQueue.length - 1;
+      // Fail over quickly to the Backup model on any Main model error (no wasted backoff loops);
+      // allow 1 quick retry on the last/only model in the chain for transient 429/5xx blips.
+      const retriesForModel = hasBackupRemaining ? 0 : 1;
 
-      if (statusCode === 400 || statusCode === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(upstreamMsg)) {
+      const attempt = attemptExpiryScanWithModel(
+        candidateModel,
+        cfg.apiKey,
+        buildRequestPayload(candidateModel),
+        retriesForModel
+      );
+
+      if (attempt.ok) {
+        successAttempt = attempt;
+        usedFallback = mIdx > 0;
+        break;
+      }
+
+      failures.push(attempt);
+    }
+
+    if (!successAttempt) {
+      const lastFailure = failures[failures.length - 1] || {
+        statusCode: 0,
+        upstreamMsg: 'Unknown AI error',
+        errorType: 'unknown',
+        model: cfg.model
+      };
+      const allKeyErrors = failures.length > 0 && failures.every(isApiKeyAuthFailure);
+      const allQuotaErrors =
+        failures.length > 0 &&
+        failures.every(function (f) {
+          return f.statusCode === 429 || /RESOURCE_EXHAUSTED/i.test(String(f.upstreamMsg || ''));
+        });
+      const allNotFoundErrors =
+        failures.length > 0 &&
+        failures.every(function (f) {
+          return f.statusCode === 404 || /NOT_FOUND/i.test(String(f.upstreamMsg || ''));
+        });
+      const triedBoth = failures.length > 1;
+
+      if (allKeyErrors) {
         return jsonOutput({
           ok: false,
           error: 'Gemini API key error. Verify GEMINI_API_KEY in Google Apps Script Script Properties.',
-          upstreamStatus: statusCode
+          upstreamStatus: lastFailure.statusCode
         });
       }
-      if (statusCode === 429 || /RESOURCE_EXHAUSTED/i.test(upstreamMsg)) {
+      if (allQuotaErrors) {
         return jsonOutput({
           ok: false,
-          error: 'AI scan quota reached. Check billing on your GEMINI_API_KEY project, or use Scan Offline.',
-          upstreamStatus: statusCode
+          error: triedBoth
+            ? 'Both Main and Backup AI models reached quota. Please try again later or use Scan Offline.'
+            : 'AI scan quota reached. Please try again later or use Scan Offline.',
+          upstreamStatus: lastFailure.statusCode
         });
       }
-      if (statusCode === 404 || /NOT_FOUND/i.test(upstreamMsg)) {
+      if (allNotFoundErrors) {
         return jsonOutput({
           ok: false,
-          error: 'Configured Gemini model (' + usedModel + ') was not found. Update GEMINI_FLASH_MODEL in Script Properties.',
-          upstreamStatus: statusCode
+          error: triedBoth
+            ? 'Configured Main and Backup AI models were not found. Update them in Admin Settings.'
+            : 'Configured AI model (' + lastFailure.model + ') was not found. Update it in Admin Settings.',
+          upstreamStatus: lastFailure.statusCode
         });
       }
 
       return jsonOutput({
         ok: false,
-        error: 'AI scan failed. Please check your connection or try Scan Offline.',
-        upstreamStatus: statusCode,
-        detail: sanitizeErrorDetail(upstreamMsg)
+        error: triedBoth
+          ? 'Both Main and Backup AI models failed. Please try again or use Scan Offline.'
+          : 'AI scan failed. Please check your connection or try Scan Offline.',
+        upstreamStatus: lastFailure.statusCode,
+        detail: sanitizeErrorDetail(lastFailure.upstreamMsg)
       });
     }
 
-    let apiJson;
-    try {
-      apiJson = JSON.parse(resText);
-    } catch (_jsonErr) {
-      return jsonOutput({ ok: false, error: 'AI returned an unreadable response. Please try again.' });
-    }
-
-    const parts =
-      (apiJson &&
-        apiJson.candidates &&
-        apiJson.candidates[0] &&
-        apiJson.candidates[0].content &&
-        apiJson.candidates[0].content.parts) ||
-      [];
-
-    let rawText = '';
-    for (let i = 0; i < parts.length; i++) {
-      if (parts[i] && typeof parts[i].text === 'string' && !parts[i].thought) {
-        rawText += parts[i].text;
-      }
-    }
-    rawText = rawText.trim();
-
-    let parsed;
-    try {
-      parsed = parseModelJsonResponse(rawText);
-    } catch (_parseErr) {
-      return jsonOutput({ ok: false, error: 'AI returned an unreadable response. Please try again.' });
-    }
-
+    const usedModel = successAttempt.model;
+    const parsed = successAttempt.parsed;
     const durationMs = Date.now() - startTime;
 
     if (!parsed || !parsed.foundDate) {
@@ -778,6 +1259,7 @@ function doPost(e) {
         reason: (parsed && parsed.reason) || 'no_date',
         matchedText: (parsed && parsed.matchedText) || '',
         model: usedModel,
+        usedFallback: usedFallback,
         durationMs: durationMs
       });
     }
@@ -801,6 +1283,7 @@ function doPost(e) {
         reason: 'invalid_date',
         matchedText: String(parsed.matchedText || ''),
         model: usedModel,
+        usedFallback: usedFallback,
         durationMs: durationMs
       });
     }
@@ -814,6 +1297,7 @@ function doPost(e) {
         reason: 'invalid_day',
         matchedText: String(parsed.matchedText || ''),
         model: usedModel,
+        usedFallback: usedFallback,
         durationMs: durationMs
       });
     }
@@ -827,6 +1311,7 @@ function doPost(e) {
       matchedText: String(parsed.matchedText || ''),
       reason: 'ok',
       model: usedModel,
+      usedFallback: usedFallback,
       durationMs: durationMs
     });
   } catch (error) {

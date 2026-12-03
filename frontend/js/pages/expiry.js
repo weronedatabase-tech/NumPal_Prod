@@ -24,6 +24,10 @@ const manualDateDisplay = document.getElementById('manual-date-display');
 const processingScreen = document.getElementById('processing-screen');
 const processingTitle = document.getElementById('processing-title');
 const processingSubtitle = document.getElementById('processing-subtitle');
+const processingProgressWrap = document.getElementById('processing-progress-wrap');
+const processingProgressBar = document.getElementById('processing-progressbar');
+const processingProgressFill = document.getElementById('processing-progress-fill');
+const processingEta = document.getElementById('processing-eta');
 const goodOverlay = document.getElementById('obnoxious-good');
 const badOverlay = document.getElementById('obnoxious-bad');
 const notFoundOverlay = document.getElementById('obnoxious-not-found');
@@ -86,10 +90,118 @@ function formatLocalIsoDate(dateObj) {
   return `${y}-${m}-${d}`;
 }
 
-function setProcessingUI(visible, title = 'Reading date...', subtitle = '') {
+const AI_AVG_DURATION_KEY = 'numpal_ai_scan_avg_ms';
+const DEFAULT_AI_ESTIMATE_MS = 6000;
+let aiProgressRafId = null;
+let aiScanStartedAt = 0;
+
+function getEstimatedAiWaitMs() {
+  try {
+    const stored = Number(localStorage.getItem(AI_AVG_DURATION_KEY));
+    if (Number.isFinite(stored) && stored >= 2000 && stored <= 20000) {
+      return stored;
+    }
+  } catch (_err) {}
+  return DEFAULT_AI_ESTIMATE_MS;
+}
+
+function recordAiScanDuration(elapsedMs) {
+  if (!Number.isFinite(elapsedMs) || elapsedMs < 800 || elapsedMs > 30000) return;
+  try {
+    const prev = getEstimatedAiWaitMs();
+    const smoothed = Math.round(prev * 0.6 + elapsedMs * 0.4);
+    const clamped = Math.max(2500, Math.min(15000, smoothed));
+    localStorage.setItem(AI_AVG_DURATION_KEY, String(clamped));
+  } catch (_err) {}
+}
+
+function setProgressBarVisual(percent, etaText) {
+  const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+  if (processingProgressFill) {
+    processingProgressFill.style.width = `${clamped}%`;
+  }
+  if (processingProgressBar) {
+    processingProgressBar.setAttribute('aria-valuenow', String(clamped));
+  }
+  if (processingEta && typeof etaText === 'string') {
+    processingEta.textContent = etaText;
+  }
+}
+
+function stopAiProgress() {
+  if (aiProgressRafId !== null) {
+    cancelAnimationFrame(aiProgressRafId);
+    aiProgressRafId = null;
+  }
+  if (processingProgressWrap) {
+    processingProgressWrap.style.display = 'none';
+  }
+  setProgressBarVisual(0, '');
+}
+
+function startAiProgress() {
+  stopAiProgress();
+  if (!processingProgressWrap) return;
+
+  const expectedMs = getEstimatedAiWaitMs();
+  aiScanStartedAt = Date.now();
+  processingProgressWrap.style.display = 'flex';
+  setProgressBarVisual(6, `About ${Math.max(1, Math.ceil(expectedMs / 1000))}s left`);
+
+  const tick = () => {
+    const elapsed = Date.now() - aiScanStartedAt;
+    let pct;
+    if (elapsed <= expectedMs) {
+      // Smooth ease-out curve from 6% to 84% over the expected wait window
+      const ratio = elapsed / expectedMs;
+      const eased = 1 - Math.pow(1 - ratio, 1.7);
+      pct = 6 + eased * 78;
+    } else {
+      // Gentle asymptotic crawl from 84% toward 95% if the model or backup takes longer
+      const extra = (elapsed - expectedMs) / 9000;
+      pct = 84 + 11 * (1 - Math.exp(-extra));
+    }
+
+    const remainingSec = Math.ceil((expectedMs - elapsed) / 1000);
+    const etaText =
+      remainingSec >= 2
+        ? `About ${remainingSec}s left`
+        : remainingSec === 1
+          ? 'Almost done...'
+          : 'Still working, almost there...';
+
+    setProgressBarVisual(pct, etaText);
+    aiProgressRafId = requestAnimationFrame(tick);
+  };
+
+  aiProgressRafId = requestAnimationFrame(tick);
+}
+
+function finishAiProgress() {
+  if (aiProgressRafId !== null) {
+    cancelAnimationFrame(aiProgressRafId);
+    aiProgressRafId = null;
+  }
+  if (aiScanStartedAt > 0) {
+    recordAiScanDuration(Date.now() - aiScanStartedAt);
+    aiScanStartedAt = 0;
+  }
+  if (!processingProgressWrap || processingProgressWrap.style.display === 'none') {
+    return Promise.resolve();
+  }
+  setProgressBarVisual(100, 'Done!');
+  return new Promise(resolve => setTimeout(resolve, 180));
+}
+
+function setProcessingUI(visible, title = 'Reading date...', subtitle = '', showAiProgress = false) {
   processingScreen.style.display = visible ? 'flex' : 'none';
   if (processingTitle) processingTitle.textContent = title;
   if (processingSubtitle) processingSubtitle.textContent = subtitle;
+  if (!visible || !showAiProgress) {
+    stopAiProgress();
+  } else {
+    startAiProgress();
+  }
 }
 
 // ==========================================
@@ -563,7 +675,7 @@ async function processImageWithAI(imageBase64, mimeType) {
   }
 
   if (typeof window.numpalSetBusy === 'function') window.numpalSetBusy(true);
-  setProcessingUI(true, 'Reading date...', 'Scanning with Gemini Flash AI...');
+  setProcessingUI(true, 'Reading date...', 'Scanning', true);
 
   try {
     const payload = {
@@ -588,6 +700,7 @@ async function processImageWithAI(imageBase64, mimeType) {
       throw new Error('Apps Script backend is outdated. Deploy backend/Code.js to Google Apps Script.');
     }
 
+    await finishAiProgress();
     setProcessingUI(false);
 
     if (data && data.foundDate && data.year && data.month && data.day) {
@@ -604,7 +717,7 @@ async function processImageWithAI(imageBase64, mimeType) {
       notFoundOverlay.style.display = 'flex';
     }
   } catch (err) {
-    console.error('Gemini Flash AI Scan Error:', err);
+    console.error('AI Scan Error:', err);
     setProcessingUI(false);
     showToast(
       err.message ||

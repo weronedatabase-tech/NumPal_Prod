@@ -102,6 +102,12 @@
       <div class="processing-spinner">⏳</div>
       <h2 id="processing-title" style="font-size: 2rem; margin: 0;">Reading date...</h2>
       <p id="processing-subtitle" style="margin: 0.6rem 0 0 0; font-size: 1.1rem; opacity: 0.85;"></p>
+      <div id="processing-progress-wrap" class="processing-progress-wrap" style="display: none;">
+          <div class="processing-progress-track" role="progressbar" id="processing-progressbar" aria-label="Scanning progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div id="processing-progress-fill" class="processing-progress-fill"></div>
+          </div>
+          <p id="processing-eta" class="processing-eta"></p>
+      </div>
   </div>
 
   <div id="obnoxious-good" class="obnoxious-overlay good" style="display: none;">

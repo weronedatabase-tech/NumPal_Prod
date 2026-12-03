@@ -56,7 +56,7 @@ function readStaticVersionMetadata() {
     const raw = fs.readFileSync(path.join(ROOT_DIR, 'version.json'), 'utf8');
     return JSON.parse(raw);
   } catch (_err) {
-    return { name: 'NumPal', version: '1.1.0', cacheVersion: 'v116' };
+    return { name: 'NumPal', version: '1.1.0', cacheVersion: 'v118' };
   }
 }
 

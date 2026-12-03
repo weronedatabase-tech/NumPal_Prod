@@ -11,15 +11,21 @@
   const LONG_PRESS_MS = 3000;
   const MOVE_CANCEL_PX = 24;
 
-  // Ephemeral in-memory session state (cleared on modal close, never stored in Web Storage)
+  // Ephemeral in-memory session state (cleared on modal open/close, never stored in Web Storage)
   let adminToken = null;
   let availableModels = [];
   let currentMainModel = '';
   let currentBackupModel = '';
   let selectedMainModel = '';
   let selectedBackupModel = '';
+  let pricingSource = '';
+  let lastRefreshedAt = 0;
+  let isCatalogLoading = false;
+  let hasLoadedLiveCatalog = false;
   let openDropdownKey = null; // 'main' | 'backup' | null
   let isBusy = false;
+
+  const AUTO_RESUME_REFRESH_MS = 30000;
 
   // Minimalist outline SVG icon helpers (static trusted markup only)
   const ICON_EYE_OPEN =
@@ -68,8 +74,10 @@
     }
 
     // Use text/plain for CORS simple request compatibility with Google Apps Script
+    // and cache: 'no-store' so live model refreshes are never served from HTTP cache.
     const res = await fetch(gasUrl, {
       method: 'POST',
+      cache: 'no-store',
       headers: {
         'Content-Type': 'text/plain;charset=utf-8'
       },
@@ -94,11 +102,20 @@
   }
 
   function apiAuthenticate(password) {
-    return postToGas({ action: 'admin_auth', password });
+    return postToGas({
+      action: 'admin_auth',
+      password,
+      deferModelFetch: true,
+      ts: Date.now()
+    });
   }
 
   function apiRefreshModels() {
-    return postToGas({ action: 'admin_refresh_models', adminToken });
+    return postToGas({
+      action: 'admin_refresh_models',
+      adminToken,
+      ts: Date.now()
+    });
   }
 
   function apiUpdateModels(mainModel, backupModel) {
@@ -108,6 +125,18 @@
       mainModel,
       backupModel
     });
+  }
+
+  function resetCatalogState() {
+    availableModels = [];
+    currentMainModel = '';
+    currentBackupModel = '';
+    selectedMainModel = '';
+    selectedBackupModel = '';
+    pricingSource = '';
+    lastRefreshedAt = 0;
+    isCatalogLoading = false;
+    hasLoadedLiveCatalog = false;
   }
 
   // ==========================================
@@ -194,18 +223,40 @@
     return null;
   }
 
+  function setSettingsControlsDisabled(disabled) {
+    const mainTrigger = document.getElementById('trigger-main-model');
+    const backupTrigger = document.getElementById('trigger-backup-model');
+    const updateBtn = document.getElementById('admin-update-btn');
+    const refreshBtn = document.getElementById('admin-refresh-models-btn');
+
+    if (mainTrigger) mainTrigger.disabled = disabled;
+    if (backupTrigger) backupTrigger.disabled = disabled;
+    if (updateBtn) updateBtn.disabled = disabled || !hasLoadedLiveCatalog;
+    if (refreshBtn) refreshBtn.disabled = disabled;
+  }
+
   function renderSelectedField(fieldKey, modelId) {
     const nameEl = document.getElementById(fieldKey === 'main' ? 'main-model-name' : 'backup-model-name');
     const idEl = document.getElementById(fieldKey === 'main' ? 'main-model-id' : 'backup-model-id');
     if (!nameEl || !idEl) return;
 
+    idEl.classList.remove('warn');
+
     const match = findModelById(modelId);
     if (match) {
       nameEl.textContent = match.displayName;
       idEl.textContent = match.id;
+    } else if (isCatalogLoading && !hasLoadedLiveCatalog) {
+      nameEl.textContent = modelId || 'Loading live free models...';
+      idEl.textContent = modelId ? 'Checking availability & cost...' : '';
     } else if (modelId) {
       nameEl.textContent = modelId;
-      idEl.textContent = 'Currently configured';
+      idEl.textContent = hasLoadedLiveCatalog
+        ? 'No longer free or deprecated — select a replacement'
+        : 'Currently configured';
+      if (hasLoadedLiveCatalog) {
+        idEl.classList.add('warn');
+      }
     } else {
       nameEl.textContent = 'Select a model';
       idEl.textContent = '';
@@ -228,7 +279,9 @@
     if (!availableModels.length) {
       const empty = document.createElement('div');
       empty.className = 'admin-dropdown-empty';
-      empty.textContent = 'No free Gemini or Gemma models were returned by Google.';
+      empty.textContent = isCatalogLoading
+        ? 'Refreshing free models from Google...'
+        : 'No verified free ($0) Gemini or Gemma models were returned by Google.';
       listEl.appendChild(empty);
       return;
     }
@@ -283,6 +336,7 @@
           } else {
             selectedBackupModel = item.id;
           }
+          setInlineError('admin-settings-error', '');
           renderSelectedField(fieldKey, item.id);
           closeDropdowns();
         });
@@ -291,8 +345,8 @@
       });
     }
 
-    appendGroup('Gemini — Free Tier', geminiModels);
-    appendGroup('Gemma — Free Tier', gemmaModels);
+    appendGroup('Gemini — Free Tier ($0)', geminiModels);
+    appendGroup('Gemma — Always Free ($0)', gemmaModels);
   }
 
   function closeDropdowns() {
@@ -311,7 +365,7 @@
   }
 
   function toggleDropdown(fieldKey) {
-    if (isBusy) return;
+    if (isBusy || isCatalogLoading) return;
     if (openDropdownKey === fieldKey) {
       closeDropdowns();
       return;
@@ -351,11 +405,96 @@
   function updateCatalogSummary() {
     const summaryEl = document.getElementById('admin-catalog-summary');
     if (!summaryEl) return;
+
+    if (isCatalogLoading) {
+      summaryEl.textContent = 'Refreshing free ($0) models live from Google...';
+      return;
+    }
+
+    if (!hasLoadedLiveCatalog) {
+      summaryEl.textContent = 'Could not load live free models';
+      return;
+    }
+
     const count = availableModels.length;
-    summaryEl.textContent =
-      count === 1
-        ? '1 free model fetched live from Google'
-        : `${count} free models fetched live from Google`;
+    const countLabel = count === 1 ? '1 free ($0) model' : `${count} free ($0) models`;
+    const sourceLabel =
+      pricingSource === 'live_official_docs'
+        ? 'Verified live against Google pricing'
+        : 'Verified live from Google';
+    summaryEl.textContent = `${countLabel} · ${sourceLabel}`;
+  }
+
+  function isSettingsViewVisible() {
+    if (!modalBackdrop || !modalBackdrop.classList.contains('open')) return false;
+    const settingsView = document.getElementById('admin-settings-view');
+    return Boolean(settingsView && settingsView.style.display !== 'none' && adminToken);
+  }
+
+  async function refreshLiveModels({ preserveSelection = true } = {}) {
+    if (!adminToken || isBusy || isCatalogLoading) return;
+
+    isBusy = true;
+    isCatalogLoading = true;
+    closeDropdowns();
+    setInlineError('admin-settings-error', '');
+    setSettingsControlsDisabled(true);
+
+    const refreshBtn = document.getElementById('admin-refresh-models-btn');
+    if (refreshBtn) {
+      refreshBtn.textContent = 'Refreshing...';
+    }
+
+    renderSelectedField('main', selectedMainModel);
+    renderSelectedField('backup', selectedBackupModel);
+    updateCatalogSummary();
+
+    try {
+      const data = await apiRefreshModels();
+      // Guard against modal closing while request was in flight
+      if (!isSettingsViewVisible()) return;
+
+      availableModels = Array.isArray(data.models) ? data.models : [];
+      currentMainModel = String(data.currentMainModel || currentMainModel).trim();
+      currentBackupModel = String(data.currentBackupModel || currentBackupModel).trim();
+      pricingSource = String(data.pricingSource || '');
+      lastRefreshedAt = Date.now();
+      hasLoadedLiveCatalog = true;
+
+      if (!preserveSelection) {
+        selectedMainModel = currentMainModel;
+        selectedBackupModel = currentBackupModel;
+      }
+
+      isCatalogLoading = false;
+      renderSelectedField('main', selectedMainModel);
+      renderSelectedField('backup', selectedBackupModel);
+      updateCatalogSummary();
+    } catch (err) {
+      isCatalogLoading = false;
+      if (!isSettingsViewVisible()) return;
+
+      if (err && err.authExpired) {
+        adminToken = null;
+        resetCatalogState();
+        showAuthView();
+        setInlineError('admin-auth-error', err.message || 'Session expired.');
+        return;
+      }
+      renderSelectedField('main', selectedMainModel);
+      renderSelectedField('backup', selectedBackupModel);
+      updateCatalogSummary();
+      setInlineError('admin-settings-error', (err && err.message) || 'Could not refresh live models from Google.');
+    } finally {
+      isBusy = false;
+      isCatalogLoading = false;
+      if (isSettingsViewVisible()) {
+        setSettingsControlsDisabled(false);
+        if (refreshBtn) {
+          refreshBtn.textContent = 'Refresh list';
+        }
+      }
+    }
   }
 
   function showAuthView() {
@@ -403,15 +542,19 @@
     if (authView) authView.style.display = 'none';
     if (settingsView) settingsView.style.display = 'flex';
     if (updateBtn) {
-      updateBtn.disabled = false;
       updateBtn.textContent = 'Update Models';
     }
 
     setInlineError('admin-settings-error', '');
     closeDropdowns();
+
+    // Always clear cached list & perform a live refresh whenever the Admin Settings view loads
+    availableModels = [];
+    hasLoadedLiveCatalog = false;
     renderSelectedField('main', selectedMainModel);
     renderSelectedField('backup', selectedBackupModel);
     updateCatalogSummary();
+    refreshLiveModels({ preserveSelection: false });
   }
 
   function openAdminModal() {
@@ -425,6 +568,7 @@
     ensureModalRoot();
     adminToken = null;
     isBusy = false;
+    resetCatalogState();
     showAuthView();
 
     modalBackdrop.classList.add('open');
@@ -443,6 +587,7 @@
 
     adminToken = null;
     isBusy = false;
+    resetCatalogState();
     const passInput = document.getElementById('admin-password-input');
     if (passInput) passInput.value = '';
 
@@ -487,6 +632,20 @@
       }
     });
 
+    // Keep models up to date if the admin leaves the panel open and returns later
+    document.addEventListener('visibilitychange', () => {
+      if (
+        document.visibilityState === 'visible' &&
+        navigator.onLine &&
+        isSettingsViewVisible() &&
+        !isBusy &&
+        !isCatalogLoading &&
+        Date.now() - lastRefreshedAt > AUTO_RESUME_REFRESH_MS
+      ) {
+        refreshLiveModels({ preserveSelection: true });
+      }
+    });
+
     // Minimalist eye outline reveal/hide toggle
     if (toggleBtn && passInput) {
       toggleBtn.addEventListener('click', () => {
@@ -499,7 +658,7 @@
       });
     }
 
-    // Authenticate against GAS Script Property "AI_Model_Change" and fetch live models
+    // Authenticate against GAS Script Property "AI_Model_Change", then live-refresh models on load
     if (authForm) {
       authForm.addEventListener('submit', async e => {
         e.preventDefault();
@@ -518,17 +677,17 @@
           enterBtn.textContent = 'Verifying...';
         }
 
+        let authenticated = false;
         try {
           const data = await apiAuthenticate(password);
           adminToken = data.adminToken || null;
-          availableModels = Array.isArray(data.models) ? data.models : [];
           currentMainModel = String(data.currentMainModel || '').trim();
           currentBackupModel = String(data.currentBackupModel || '').trim();
           selectedMainModel = currentMainModel;
           selectedBackupModel = currentBackupModel;
 
           if (passInput) passInput.value = '';
-          showSettingsView();
+          authenticated = Boolean(adminToken);
         } catch (err) {
           setInlineError('admin-auth-error', (err && err.message) || 'Authentication failed.');
         } finally {
@@ -537,6 +696,10 @@
             enterBtn.disabled = false;
             enterBtn.textContent = 'Enter Settings';
           }
+        }
+
+        if (authenticated) {
+          showSettingsView();
         }
       });
     }
@@ -556,50 +719,30 @@
     }
 
     if (refreshBtn) {
-      refreshBtn.addEventListener('click', async () => {
-        if (isBusy) return;
-        isBusy = true;
-        closeDropdowns();
-        setInlineError('admin-settings-error', '');
-        refreshBtn.disabled = true;
-        refreshBtn.textContent = 'Refreshing...';
-
-        try {
-          const data = await apiRefreshModels();
-          availableModels = Array.isArray(data.models) ? data.models : [];
-          currentMainModel = String(data.currentMainModel || currentMainModel).trim();
-          currentBackupModel = String(data.currentBackupModel || currentBackupModel).trim();
-          renderSelectedField('main', selectedMainModel);
-          renderSelectedField('backup', selectedBackupModel);
-          updateCatalogSummary();
-        } catch (err) {
-          if (err && err.authExpired) {
-            adminToken = null;
-            showAuthView();
-            setInlineError('admin-auth-error', err.message || 'Session expired.');
-          } else {
-            setInlineError('admin-settings-error', (err && err.message) || 'Could not refresh models.');
-          }
-        } finally {
-          isBusy = false;
-          refreshBtn.disabled = false;
-          refreshBtn.textContent = 'Refresh list';
-        }
+      refreshBtn.addEventListener('click', () => {
+        refreshLiveModels({ preserveSelection: true });
       });
     }
 
     if (updateBtn) {
       updateBtn.addEventListener('click', async () => {
-        if (isBusy) return;
+        if (isBusy || isCatalogLoading) return;
         if (!selectedMainModel || !selectedBackupModel) {
           setInlineError('admin-settings-error', 'Please select both a Main AI Model and a Backup AI Model.');
+          return;
+        }
+        if (!findModelById(selectedMainModel) || !findModelById(selectedBackupModel)) {
+          setInlineError(
+            'admin-settings-error',
+            'Please select a currently active free ($0) model for both Main and Backup.'
+          );
           return;
         }
 
         isBusy = true;
         closeDropdowns();
         setInlineError('admin-settings-error', '');
-        updateBtn.disabled = true;
+        setSettingsControlsDisabled(true);
         updateBtn.textContent = 'Updating...';
 
         try {
@@ -611,6 +754,7 @@
         } catch (err) {
           if (err && err.authExpired) {
             adminToken = null;
+            resetCatalogState();
             showAuthView();
             setInlineError('admin-auth-error', err.message || 'Session expired.');
           } else {
@@ -618,8 +762,8 @@
           }
         } finally {
           isBusy = false;
-          if (updateBtn) {
-            updateBtn.disabled = false;
+          if (isSettingsViewVisible()) {
+            setSettingsControlsDisabled(false);
             updateBtn.textContent = 'Update Models';
           }
         }
