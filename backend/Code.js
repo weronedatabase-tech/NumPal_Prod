@@ -170,11 +170,12 @@ const VERIFIED_FREE_GEMINI_SNAPSHOT = {
   'gemini-3.6-flash': { freeTierEligible: true, alwaysFree: false },
   'gemini-3.5-flash-lite': { freeTierEligible: true, alwaysFree: false },
   'gemini-3.1-flash-lite': { freeTierEligible: true, alwaysFree: false },
-  'gemini-3-flash-preview': { freeTierEligible: true, alwaysFree: false },
-  'gemini-2.5-flash-lite': { freeTierEligible: true, alwaysFree: false }
+  'gemini-3-flash-preview': { freeTierEligible: true, alwaysFree: false }
 };
 
-// Baseline deprecated / shut-down / auto-routed models from ai.google.dev/gemini-api/docs/deprecations.md.txt
+// Baseline deprecated, shut-down, auto-routed, or restricted-access models from
+// ai.google.dev/gemini-api/docs/deprecations.md.txt (gemini-2.5-flash-lite returns 404
+// on projects without prior Gemini 2.5 usage).
 const BASELINE_DEPRECATED_MODELS = {
   'gemini-4-argon': true,
   'gemini-3.7-flash': true,
@@ -186,6 +187,7 @@ const BASELINE_DEPRECATED_MODELS = {
   'gemini-2.5-pro-preview-05-06': true,
   'gemini-2.5-pro-preview-06-05': true,
   'gemini-2.5-flash': true,
+  'gemini-2.5-flash-lite': true,
   'gemini-2.5-flash-lite-preview-09-2025': true,
   'gemini-2.5-flash-preview-05-20': true,
   'gemini-2.5-flash-preview-09-2025': true,
@@ -287,6 +289,13 @@ function parseOfficialDeprecationsDoc(markdownText) {
     deprecated[baseKeys[i]] = true;
   }
   if (!markdownText || typeof markdownText !== 'string') return deprecated;
+
+  // Exclude models restricted to prior/existing users (which return 404 on newer API keys)
+  const restrictedRegex = /Access to `([a-z0-9._-]+)` requires prior/gi;
+  let restrictedMatch;
+  while ((restrictedMatch = restrictedRegex.exec(markdownText)) !== null) {
+    deprecated[restrictedMatch[1].toLowerCase()] = true;
+  }
 
   const nowMs = Date.now();
   const sections = markdownText.split(/(?=^#{2,3}\s+)/m);
@@ -965,6 +974,7 @@ function doGet() {
   return jsonOutput({
     ok: true,
     service: 'NumPal Expiry AI Scanner',
+    backendVersion: '2026-12-03-failover-v2',
     model: cfg.model,
     fallbackModel: cfg.fallbackModel || null,
     configured: Boolean(cfg.apiKey),
